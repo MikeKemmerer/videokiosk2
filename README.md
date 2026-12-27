@@ -7,7 +7,7 @@ A kiosk-mode video display system for Raspberry Pi. Plays an HLS/MPEG-TS video s
 - VLC fullscreen playback with freeze and CPU-stall detection
 - Automatic failover to Midori on Raspberry Pi OS and Falkon on other installs
 - Scheduled service restarts via an external API
-- Configurable restart delay with schedule-supersede logic
+- Immediate scheduled playback with one conditional retry and schedule-supersede logic
 - Optional Fire TV standby/wake control through Bluetooth HID
 - Systemd service integration
 
@@ -71,7 +71,8 @@ The installer will prompt for:
 - **Video feed URL** — the HLS/MPEG-TS stream endpoint
 - **Failover browser URL** — the page to show when the stream is unavailable
 - **Schedule API URL** — endpoint providing restart trigger timing
-- **Restart delay** — minutes to wait before acting on a restart trigger
+- **Stream retry interval** — minutes after the immediate start to retry if VLC
+  is absent (5 by default; 0 disables the retry)
 
 The generated wrapper discovers a usable Xauthority file each time it starts,
 so it does not rely on a stale path after a graphical-session restart. On a
@@ -102,10 +103,19 @@ profile: `sudo aa-enforce /etc/apparmor.d/videokiosk2`.
 	failover browser opens in fullscreen. Raspberry Pi OS uses Midori; other
 	installs use Falkon. Falkon uses a private, extension-free session for each
 	failover, so it does not restore or accumulate previous tabs.
-3. A companion scheduler script polls a REST API for scheduled restarts (e.g., before a live stream begins) and restarts the systemd service on cue.
-	It runs the optional `tvOn.sh` hook after each scheduled restart. While the
-	failover browser is visible, it runs `tvStandby.sh` after
+3. A companion scheduler script polls a REST API for scheduled restarts and
+	restarts the systemd service at the scheduled timestamp without an initial
+	delay. Between polls it shortens its wait to meet a known trigger time.
+	It runs the optional `tvOn.sh` hook immediately after the restart. Five
+	minutes later, it retries once if the kiosk wrapper has no VLC child process
+	(for example, because it has fallen back to the browser). Healthy playback
+	is left alone. A superseding schedule trigger cancels the pending retry.
+	While the failover browser is visible, it runs `tvStandby.sh` after
 	`STANDBY_AFTER_MINUTES` (60 by default).
+
+The retry checks the VLC process, not whether the TV panel is powered on or
+actually displaying the service. Bluetooth HID connectivity is not a panel
+power-state signal.
 
 ### Standby countdown state
 
@@ -114,14 +124,42 @@ The wrapper keeps the standby countdown in `/run/videokiosk2/standby.json`
 restarts): `state` is `counting`, `fired`, `idle`, or `disabled`, with the
 failover start, base minutes, net adjustment, and deadline as epoch seconds. The
 wrapper re-reads `/run/videokiosk2/standby-adjust` (net minutes to add or
-subtract, clamped to `-STANDBY_AFTER_MINUTES` .. 720) every 10 seconds, so a
+subtract, clamped to the negative base captured at countdown start .. 720) every 10 seconds, so a
 root helper such as Church Monitoring's can extend or shorten the current
 countdown. The adjustment is cleared when the failover browser exits.
+
+Starting with 1.2.0, both wrappers publish `settings_version: 1` and
+`default_minutes`, including an initial idle state before playback. Church
+Monitoring can persist a root-managed, mode-0644 whole-number override in
+`/etc/videokiosk2/standby-after-minutes` (5–720). It is parsed as data, never
+sourced, and defaults to the startup `STANDBY_AFTER_MINUTES` when absent or
+invalid. Each new countdown captures its base independently; saving a default
+does not change active playback or a running deadline. An explicit current
+application adjusts the captured base to the selected **total time from
+failover start**, requiring at least five minutes left. The wrapper and helper
+serialize state/adjustment changes with `/run/videokiosk2/standby.lock`.
+
+The override persists across restarts and installer updates; back it up alongside
+`/etc/videokiosk2/local.conf`, and add it to older Monitoring app backup manifests.
+Existing `STANDBY_AFTER_MINUTES=0` remains supported for legacy configuration,
+but Monitoring offers no disable option: saving a positive override enables
+future countdowns. Older deployed wrappers must be updated before Monitoring
+can save settings; deployment and service restarts require separate approval.
+
+Offline regression checks: `bash tests/test-standby-timer.sh` exercises the
+generated wrapper; `STANDBY_STANDALONE=1 bash tests/test-standby-timer.sh` exercises
+the standalone copy. Both use the sibling church-monitoring helper; override
+its checkout with `MONITORING_SRC` if needed. They do not start host services.
 
 ## Configuration
 
 Configuration can be supplied interactively or with `--feed-url`,
 `--browser-url`, `--schedule-url`, `--restart-delay-minutes`, and GPIO flags.
+Starting with 1.1.1, the legacy-named `--restart-delay-minutes` option and
+`RESTART_DELAY_MINUTES` setting control the single conditional retry interval,
+not a delay before the first start. Existing values are retained on upgrade:
+5 now means start immediately and check again after five minutes; 0 disables
+the retry.
 The installer writes the final values into generated scripts. `local.conf` can
 also set `FAILOVER_BROWSER` when you need to override the OS-based default.
 For a 1080p Falkon kiosk displaying a 720p-oriented page, set

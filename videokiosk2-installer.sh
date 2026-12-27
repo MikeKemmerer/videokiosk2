@@ -44,7 +44,7 @@ FIRETV_BLUEZ_CONFIG_PATH="/etc/bluetooth/main.conf"
 DEFAULT_URL="http://your-stream-server:8086/2.ts"
 DEFAULT_BROWSER_URL="http://your-calendar-server:8000"
 DEFAULT_SCHEDULE_URL="http://your-calendar-server:8000/api/service-restart-schedule"
-DEFAULT_RESTART_DELAY_MINUTES=0
+DEFAULT_RESTART_DELAY_MINUTES=5
 FEED_URL="${FEED_URL:-}"
 BROWSER_URL="${BROWSER_URL:-}"
 SCHEDULE_URL="${SCHEDULE_URL:-}"
@@ -89,7 +89,7 @@ Options:
     --browser-url URL    Failover browser URL.
     --browser-scale SCALE  Falkon UI scale: 1, 1.25, 1.5, 1.75, 2, 2.5, 3, or 4 (default: 1).
     --schedule-url URL   Restart schedule API URL.
-    --restart-delay-minutes MINUTES  Delay scheduled restarts by this many minutes.
+    --restart-delay-minutes MINUTES  Retry after this many minutes if VLC is absent (default: 5; 0 disables).
     --audio-output MODE   Select auto or alsa audio output (default: auto).
     --alsa-audio-device DEVICE  ALSA device used with --audio-output alsa.
                                Find HDMI devices with: aplay -L | grep '^hdmi:'
@@ -949,19 +949,19 @@ prompt_restart_delay_minutes() {
     if [[ -z "$RESTART_DELAY_MINUTES" ]]; then
         [[ $NON_INTERACTIVE -eq 0 ]] || { echo "--non-interactive requires --restart-delay-minutes." >&2; exit 1; }
         echo
-        read -r -p "Enter restart delay in minutes [default: ${DEFAULT_RESTART_DELAY_MINUTES}] (press Enter or 0 for no delay): " RESTART_DELAY_MINUTES
+        read -r -p "Enter stream retry interval in minutes [default: ${DEFAULT_RESTART_DELAY_MINUTES}] (0 disables retry): " RESTART_DELAY_MINUTES
         RESTART_DELAY_MINUTES="${RESTART_DELAY_MINUTES:-$DEFAULT_RESTART_DELAY_MINUTES}"
     fi
 
     if [[ ! "$RESTART_DELAY_MINUTES" =~ ^[0-9]+$ ]]; then
-        echo "Restart delay must be a non-negative whole number of minutes." >&2
+        echo "Stream retry interval must be a non-negative whole number of minutes." >&2
         exit 1
     fi
 
     if (( RESTART_DELAY_MINUTES == 0 )); then
-        echo "Restart delay disabled (no delay)."
+        echo "Scheduled playback starts immediately; delayed retry disabled."
     else
-        echo "Using restart delay: ${RESTART_DELAY_MINUTES} minute(s)."
+        echo "Scheduled playback starts immediately; retrying after ${RESTART_DELAY_MINUTES} minute(s) if VLC is absent."
     fi
 }
 
@@ -1457,11 +1457,35 @@ launch_failover_browser() {
     cancel_standby_actions
 }
 
+standby_default_minutes() {
+    local value
+    value=$(cat "${STANDBY_DEFAULT_FILE:-/etc/videokiosk2/standby-after-minutes}" 2>/dev/null || true)
+    if [[ "$value" =~ ^[1-9][0-9]{0,2}$ && "$value" -ge 5 && "$value" -le 720 ]]; then
+        echo "$value"
+    elif [[ "$STANDBY_AFTER_MINUTES" =~ ^(0|[1-9][0-9]{0,2})$ && "$STANDBY_AFTER_MINUTES" -le 720 ]]; then
+        echo "$STANDBY_AFTER_MINUTES"
+    else
+        echo 60
+    fi
+}
+
+standby_lock() {
+    [[ -d "$STANDBY_STATE_DIR" && -w "$STANDBY_STATE_DIR" ]] || return 0
+    [[ -e "$STANDBY_STATE_DIR/standby.lock" ]] || (umask 022; : >"$STANDBY_STATE_DIR/standby.lock")
+    exec 9<"$STANDBY_STATE_DIR/standby.lock"
+    flock -x 9
+}
+
+standby_unlock() {
+    [[ -r "$STANDBY_STATE_DIR/standby.lock" ]] && flock -u 9
+    return 0
+}
+
 standby_adjust_minutes() {
     local adjust
     adjust=$(cat "$STANDBY_STATE_DIR/standby-adjust" 2>/dev/null || true)
     [[ "$adjust" =~ ^-?[0-9]+$ ]] || adjust=0
-    (( adjust < -STANDBY_AFTER_MINUTES )) && adjust=$(( -STANDBY_AFTER_MINUTES ))
+    (( adjust < -${STANDBY_BASE_MINUTES:-$STANDBY_AFTER_MINUTES} )) && adjust=$(( -${STANDBY_BASE_MINUTES:-$STANDBY_AFTER_MINUTES} ))
     (( adjust > STANDBY_MAX_ADJUST_MINUTES )) && adjust=$STANDBY_MAX_ADJUST_MINUTES
     echo "$adjust"
 }
@@ -1471,36 +1495,45 @@ write_standby_state() {
     [[ -d "$STANDBY_STATE_DIR" && -w "$STANDBY_STATE_DIR" ]] || return 0
     local file="$STANDBY_STATE_DIR/standby.json" tmp
     tmp="$file.$$"
-    printf '{"state":"%s","failover_started":%s,"base_minutes":%s,"adjust_minutes":%s,"deadline":%s,"fired_at":%s,"updated":%s,"unit_seconds":%s}\n' \
-        "$1" "${2:-null}" "${3:-null}" "${4:-0}" "${5:-null}" "${6:-null}" "$(date +%s)" "$STANDBY_UNIT_SECONDS" \
-        >"$tmp" 2>/dev/null && mv -f "$tmp" "$file" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+    if printf '{"state":"%s","failover_started":%s,"base_minutes":%s,"adjust_minutes":%s,"deadline":%s,"fired_at":%s,"updated":%s,"unit_seconds":%s,"settings_version":1,"default_minutes":%s}\n' \
+        "$1" "${2:-null}" "${3:-null}" "${4:-0}" "${5:-null}" "${6:-null}" "$(date +%s)" "$STANDBY_UNIT_SECONDS" "$(standby_default_minutes)" \
+        >"$tmp" 2>/dev/null; then
+        mv -f "$tmp" "$file" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+    else
+        rm -f "$tmp" 2>/dev/null
+    fi
     return 0
 }
 
 schedule_standby_actions() {
-    if [[ ! "$STANDBY_AFTER_MINUTES" =~ ^[0-9]+$ ]]; then
-        log "WARN" "Invalid STANDBY_AFTER_MINUTES '$STANDBY_AFTER_MINUTES'; using 60"
-        STANDBY_AFTER_MINUTES=60
-    fi
-    if (( STANDBY_AFTER_MINUTES == 0 )); then
+    local STANDBY_BASE_MINUTES
+    standby_lock
+    STANDBY_BASE_MINUTES=$(standby_default_minutes)
+    rm -f "$STANDBY_STATE_DIR/standby-adjust" 2>/dev/null || true
+    if (( STANDBY_BASE_MINUTES == 0 )); then
         write_standby_state disabled
+        standby_unlock
         return
     fi
+    standby_unlock
 
     local started
     started=$(date +%s)
     (
         local adjust deadline now
         while true; do
+            standby_lock
             adjust=$(standby_adjust_minutes)
-            deadline=$(( started + (STANDBY_AFTER_MINUTES + adjust) * STANDBY_UNIT_SECONDS ))
+            deadline=$(( started + (STANDBY_BASE_MINUTES + adjust) * STANDBY_UNIT_SECONDS ))
             now=$(date +%s)
             (( now >= deadline )) && break
-            write_standby_state counting "$started" "$STANDBY_AFTER_MINUTES" "$adjust" "$deadline"
+            write_standby_state counting "$started" "$STANDBY_BASE_MINUTES" "$adjust" "$deadline"
+            standby_unlock
             sleep "$STANDBY_TICK_SECONDS"
         done
-        log "INFO" "Failover browser active for $((STANDBY_AFTER_MINUTES + adjust)) minutes; running standby hook"
-        write_standby_state fired "$started" "$STANDBY_AFTER_MINUTES" "$adjust" "$deadline" "$now"
+        log "INFO" "Failover browser active for $((STANDBY_BASE_MINUTES + adjust)) minutes; running standby hook"
+        write_standby_state fired "$started" "$STANDBY_BASE_MINUTES" "$adjust" "$deadline" "$now"
+        standby_unlock
         if [[ -x "__HOOK_DIR__/tvStandby.sh" ]]; then
             __HOOK_DIR__/tvStandby.sh || log "WARN" "tvStandby.sh exited with code $?"
         fi
@@ -1510,10 +1543,12 @@ schedule_standby_actions() {
 
 cancel_standby_actions() {
     if [[ -n "$STANDBY_TIMER_PID" ]]; then
+        standby_lock
         kill "$STANDBY_TIMER_PID" 2>/dev/null || true
         STANDBY_TIMER_PID=""
         rm -f "$STANDBY_STATE_DIR/standby-adjust" 2>/dev/null || true
         write_standby_state idle
+        standby_unlock
     fi
 }
 
@@ -1574,7 +1609,9 @@ PY
 
 resolve_x11_session || exit 1
 disable_screen_blanking
-sleep 20
+standby_lock
+write_standby_state idle
+standby_unlock
 start_vlc
 sleep 5
 
@@ -1782,6 +1819,29 @@ log() {
     logger -t videokiosk2-scheduler "$line"
 }
 
+restart_playback() {
+    local trigger_id="$1"
+    if systemctl restart "$SERVICE_NAME"; then
+        echo "$trigger_id" > "$STATE_FILE"
+        last_trigger_id="$trigger_id"
+        log "INFO" "Restart completed for trigger $trigger_id"
+        if [[ -x "__HOOK_DIR__/tvOn.sh" ]]; then
+            log "INFO" "Running tvOn.sh"
+            __HOOK_DIR__/tvOn.sh || log "WARN" "tvOn.sh exited with code $?"
+        fi
+        return 0
+    fi
+    log "ERROR" "Restart command failed for trigger $trigger_id"
+    return 1
+}
+
+vlc_is_running() {
+    local wrapper_pid
+    wrapper_pid=$(systemctl show "$SERVICE_NAME" --property=MainPID --value) || return 1
+    [[ "$wrapper_pid" =~ ^[0-9]+$ ]] && (( wrapper_pid > 0 )) || return 1
+    pgrep -P "$wrapper_pid" -x vlc >/dev/null
+}
+
 last_trigger_id=""
 if [[ -f "$STATE_FILE" ]]; then
     last_trigger_id=$(cat "$STATE_FILE" 2>/dev/null || true)
@@ -1888,6 +1948,13 @@ PY
         last_heartbeat_epoch=$now_epoch
     fi
 
+    if (( now_epoch < restart_epoch )); then
+        until_restart=$((restart_epoch - now_epoch))
+        sleep "$(( until_restart < POLL_INTERVAL ? until_restart : POLL_INTERVAL ))"
+        now_epoch=$(date +%s)
+        (( now_epoch >= restart_epoch )) || continue
+    fi
+
     if (( now_epoch >= restart_epoch )); then
         if [[ "$trigger_id" == "$last_trigger_id" ]]; then
             sleep "$POLL_INTERVAL"
@@ -1895,15 +1962,17 @@ PY
         fi
 
         log "INFO" "Triggering restart for Services event: ${source_summary:-unknown}"
+        retry_deadline=$((now_epoch + RESTART_DELAY_MINUTES * 60))
+        last_trigger_id="$trigger_id"
+        restart_playback "$trigger_id" || true
         if (( RESTART_DELAY_MINUTES > 0 )); then
-            delay_seconds=$((RESTART_DELAY_MINUTES * 60))
-            log "INFO" "Delaying restart by ${RESTART_DELAY_MINUTES} minute(s) (${delay_seconds}s)"
-            delay_remaining=$delay_seconds
-            delay_superseded=0
-            while (( delay_remaining > 0 )); do
-                sleep_chunk=$(( delay_remaining < POLL_INTERVAL ? delay_remaining : POLL_INTERVAL ))
+            log "INFO" "Checking VLC for trigger $trigger_id after ${RESTART_DELAY_MINUTES} minute(s)"
+            retry_superseded=0
+            while true; do
+                retry_remaining=$((retry_deadline - $(date +%s)))
+                (( retry_remaining > 0 )) || break
+                sleep_chunk=$(( retry_remaining < POLL_INTERVAL ? retry_remaining : POLL_INTERVAL ))
                 sleep "$sleep_chunk"
-                delay_remaining=$((delay_remaining - sleep_chunk))
 
                 check_payload=""
                 if check_payload=$(curl -fsS --connect-timeout 10 --max-time 10 "$SCHEDULE_URL" 2>/dev/null); then
@@ -1922,26 +1991,21 @@ if tid:
     print(tid)
 ' 2>/dev/null) || true
                     if [[ -n "$check_id" && "$check_id" != "$trigger_id" ]]; then
-                        log "INFO" "Delay superseded: new trigger=${check_id} (was ${trigger_id}); aborting current delay"
-                        delay_superseded=1
+                        log "INFO" "Retry superseded: new trigger=${check_id} (was ${trigger_id}); cancelling pending retry"
+                        retry_superseded=1
                         break
                     fi
                 fi
             done
-            if (( delay_superseded == 1 )); then
+            if (( retry_superseded == 1 )); then
                 continue
             fi
-        fi
-        if systemctl restart "$SERVICE_NAME"; then
-            echo "$trigger_id" > "$STATE_FILE"
-            last_trigger_id="$trigger_id"
-            log "INFO" "Restart completed for trigger $trigger_id"
-            if [[ -x "__HOOK_DIR__/tvOn.sh" ]]; then
-                log "INFO" "Running tvOn.sh"
-                __HOOK_DIR__/tvOn.sh || log "WARN" "tvOn.sh exited with code $?"
+            if vlc_is_running; then
+                log "INFO" "VLC is running for trigger $trigger_id; no retry needed"
+            else
+                log "WARN" "VLC is absent for trigger $trigger_id; retrying playback once"
+                restart_playback "$trigger_id" || true
             fi
-        else
-            log "ERROR" "Restart command failed for trigger $trigger_id"
         fi
     fi
 

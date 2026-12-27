@@ -3,6 +3,9 @@
 # This file is sourced by vlc-wrapper.sh at runtime.
 STREAM_URL="http://your-stream-server:8086/0.ts"
 BROWSER_URL="http://your-calendar-server:8000"
+# Scheduled playback starts immediately. This legacy-named setting controls
+# one retry if VLC is absent after this many minutes (0 disables retry).
+# RESTART_DELAY_MINUTES="5"
 # Use direct ALSA output for a specific HDMI device when needed.
 # List available HDMI identifiers with: aplay -L | grep '^hdmi:'
 # AUDIO_OUTPUT="alsa"
@@ -14,6 +17,8 @@ BROWSER_URL="http://your-calendar-server:8000"
 # Minutes to keep the failover browser visible before running tvStandby.sh.
 # Set to 0 to disable the standby hook timer.
 # STANDBY_AFTER_MINUTES="60"
+# Church Monitoring may override future countdowns with a root-managed numeric
+# /etc/videokiosk2/standby-after-minutes file (5..720); local.conf is not rewritten.
 # Set to true after installing Bluetooth HID control for a paired Fire TV.
 # FIRETV_BLUETOOTH_ENABLED="false"
 # Pair Fire TV power with the X11 output so HDMI cannot remain off after wake.

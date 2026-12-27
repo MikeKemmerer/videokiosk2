@@ -40,6 +40,10 @@ STREAM_PROBE_FAILURE_COUNT=0
 LAST_FRAME_HASH=""
 LAST_STREAM_PROBE=0
 STANDBY_TIMER_PID=""
+STANDBY_STATE_DIR="${STANDBY_STATE_DIR:-/run/videokiosk2}"
+STANDBY_TICK_SECONDS="${STANDBY_TICK_SECONDS:-10}"
+STANDBY_UNIT_SECONDS="${STANDBY_UNIT_SECONDS:-60}"
+STANDBY_MAX_ADJUST_MINUTES=720
 
 log() {
     local level="$1"
@@ -90,11 +94,51 @@ disable_screen_blanking() {
     xset s noblank || log "WARN" "Unable to disable X11 screen blanking"
 }
 
-validate_standby_duration() {
-    if [[ ! "$STANDBY_AFTER_MINUTES" =~ ^[0-9]+$ ]]; then
-        log "WARN" "Invalid STANDBY_AFTER_MINUTES '$STANDBY_AFTER_MINUTES'; using 60"
-        STANDBY_AFTER_MINUTES=60
+standby_default_minutes() {
+    local value
+    value=$(cat "${STANDBY_DEFAULT_FILE:-/etc/videokiosk2/standby-after-minutes}" 2>/dev/null || true)
+    if [[ "$value" =~ ^[1-9][0-9]{0,2}$ && "$value" -ge 5 && "$value" -le 720 ]]; then
+        echo "$value"
+    elif [[ "$STANDBY_AFTER_MINUTES" =~ ^(0|[1-9][0-9]{0,2})$ && "$STANDBY_AFTER_MINUTES" -le 720 ]]; then
+        echo "$STANDBY_AFTER_MINUTES"
+    else
+        echo 60
     fi
+}
+
+standby_lock() {
+    [[ -d "$STANDBY_STATE_DIR" && -w "$STANDBY_STATE_DIR" ]] || return 0
+    [[ -e "$STANDBY_STATE_DIR/standby.lock" ]] || (umask 022; : >"$STANDBY_STATE_DIR/standby.lock")
+    exec 9<"$STANDBY_STATE_DIR/standby.lock"
+    flock -x 9
+}
+
+standby_unlock() {
+    [[ -r "$STANDBY_STATE_DIR/standby.lock" ]] && flock -u 9
+    return 0
+}
+
+standby_adjust_minutes() {
+    local adjust
+    adjust=$(cat "$STANDBY_STATE_DIR/standby-adjust" 2>/dev/null || true)
+    [[ "$adjust" =~ ^-?[0-9]+$ ]] || adjust=0
+    (( adjust < -${STANDBY_BASE_MINUTES:-$STANDBY_AFTER_MINUTES} )) && adjust=$(( -${STANDBY_BASE_MINUTES:-$STANDBY_AFTER_MINUTES} ))
+    (( adjust > STANDBY_MAX_ADJUST_MINUTES )) && adjust=$STANDBY_MAX_ADJUST_MINUTES
+    echo "$adjust"
+}
+
+write_standby_state() {
+    [[ -d "$STANDBY_STATE_DIR" && -w "$STANDBY_STATE_DIR" ]] || return 0
+    local file="$STANDBY_STATE_DIR/standby.json" tmp
+    tmp="$file.$$"
+    if printf '{"state":"%s","failover_started":%s,"base_minutes":%s,"adjust_minutes":%s,"deadline":%s,"fired_at":%s,"updated":%s,"unit_seconds":%s,"settings_version":1,"default_minutes":%s}\n' \
+        "$1" "${2:-null}" "${3:-null}" "${4:-0}" "${5:-null}" "${6:-null}" "$(date +%s)" "$STANDBY_UNIT_SECONDS" "$(standby_default_minutes)" \
+        >"$tmp" 2>/dev/null; then
+        mv -f "$tmp" "$file" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+    else
+        rm -f "$tmp" 2>/dev/null
+    fi
+    return 0
 }
 
 run_standby_actions() {
@@ -105,12 +149,32 @@ run_standby_actions() {
 }
 
 schedule_standby_actions() {
-    validate_standby_duration
-    (( STANDBY_AFTER_MINUTES > 0 )) || return
+    local STANDBY_BASE_MINUTES started
+    standby_lock
+    STANDBY_BASE_MINUTES=$(standby_default_minutes)
+    rm -f "$STANDBY_STATE_DIR/standby-adjust" 2>/dev/null || true
+    if (( STANDBY_BASE_MINUTES == 0 )); then
+        write_standby_state disabled
+        standby_unlock
+        return
+    fi
+    standby_unlock
+    started=$(date +%s)
 
     (
-        sleep "$((STANDBY_AFTER_MINUTES * 60))"
-        log "INFO" "Failover browser active for ${STANDBY_AFTER_MINUTES} minutes; running standby actions"
+        local adjust deadline now
+        while true; do
+            standby_lock
+            adjust=$(standby_adjust_minutes)
+            deadline=$(( started + (STANDBY_BASE_MINUTES + adjust) * STANDBY_UNIT_SECONDS ))
+            now=$(date +%s)
+            (( now >= deadline )) && break
+            write_standby_state counting "$started" "$STANDBY_BASE_MINUTES" "$adjust" "$deadline"
+            standby_unlock
+            sleep "$STANDBY_TICK_SECONDS"
+        done
+        write_standby_state fired "$started" "$STANDBY_BASE_MINUTES" "$adjust" "$deadline" "$now"
+        standby_unlock
         run_standby_actions
     ) &
     STANDBY_TIMER_PID=$!
@@ -118,8 +182,12 @@ schedule_standby_actions() {
 
 cancel_standby_actions() {
     if [[ -n "$STANDBY_TIMER_PID" ]]; then
+        standby_lock
         kill "$STANDBY_TIMER_PID" 2>/dev/null || true
         STANDBY_TIMER_PID=""
+        rm -f "$STANDBY_STATE_DIR/standby-adjust" 2>/dev/null || true
+        write_standby_state idle
+        standby_unlock
     fi
 }
 
@@ -476,7 +544,9 @@ PY
 
 resolve_x11_session || exit 1
 disable_screen_blanking
-sleep 20
+standby_lock
+write_standby_state idle
+standby_unlock
 start_vlc
 sleep 5
 
